@@ -1,0 +1,283 @@
+name: Compile Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      clang_version:
+        description: Type the clang version of ur kernel
+        required: true
+        type: choice
+        options:
+          - clang-3289846
+          - clang-r450784e
+          - clang-r475365b
+          - clang-r487747c
+          - clang-r498229b
+          - clang-r510928
+          - clang-r547379
+          - clang-r563880
+          - clang-r563880c
+          - clang-r574158
+          - clang-stable
+
+      kernel_source:
+        description: Kernel Source Repo URL
+        required: true
+        type: string
+
+      kernel_branch:
+        description: Kernel Branch
+        required: true
+        type: string
+
+      defconfig_name:
+        description: Defconfig Name
+        required: true
+        type: string
+
+      device_codename:
+        description: Device Codename (e.g. marble, alioth, vayu)
+        required: true
+        type: string
+
+      ksu_type:
+        description: "KernelSU Version (choose Custom to use your own command below)"
+        required: true
+        type: choice
+        options:
+          - None
+          - KernelSU-by-xx
+          - ReSukiSU
+          - Custom
+
+      ksu_custom_cmd:
+        description: 'Only for ksu_type=Custom. Your full setup command, e.g. curl -LSs "https://raw.githubusercontent.com/USER/KernelSU/main/kernel/setup.sh" | bash -s main'
+        required: false
+        type: string
+        default: ""
+
+      enable_susfs:
+        description: "Enable SUSFS? (true = apply susfs patch + CONFIG_KSU_SUSFS=y, false = SUSFS fully disabled)"
+        required: true
+        type: boolean
+        default: false
+
+      susfs_patch_url:
+        description: "Only if SUSFS=true. Raw URL of your susfs .patch (empty = default 4.14 patch)"
+        required: false
+        type: string
+        default: ""
+
+      susfs_hook_script_url:
+        description: "Only if SUSFS=true. Raw URL of your inline hook .sh (empty = default script)"
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  Kernel_CI:
+    env:
+        GH_TOKEN: ${{ github.token }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+      checks: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate inputs
+        env:
+          KSU_TYPE: ${{ inputs.ksu_type }}
+          KSU_CMD: ${{ inputs.ksu_custom_cmd }}
+          ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+        run: |
+          if [[ "$KSU_TYPE" == "Custom" && -z "$KSU_CMD" ]]; then
+            echo "::error::ksu_type is Custom but ksu_custom_cmd is empty"
+            exit 1
+          fi
+          if [[ "$ENABLE_SUSFS" == "true" && "$KSU_TYPE" == "None" ]]; then
+            echo "::error::SUSFS needs KernelSU. Select a ksu_type or set enable_susfs=false"
+            exit 1
+          fi
+
+      - name: Setup SWAP
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 16
+
+      - name: Install build dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y \
+          bc bison flex \
+          libssl-dev \
+          libelf-dev \
+          libdw-dev \
+          build-essential \
+          lz4 \
+          git \
+          python3 \
+          curl \
+          dwarves \
+          cpio \
+          gcc-aarch64-linux-gnu
+
+      - name: Clone Kernel Source
+        env:
+          KERNEL_SOURCE: ${{ inputs.kernel_source }}
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+        run: |
+          git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_SOURCE" kernel
+
+      - name: Download AOSP Clang
+        run: |
+          mkdir -p toolchains/${{ inputs.clang_version }}
+          cd toolchains
+          OLD_TAGS=("clang-r450784e" "clang-r475365b" "clang-r487747c" "clang-r498229b" "clang-r510928")
+          if [[ " ${OLD_TAGS[@]} " =~ " ${{ inputs.clang_version }} " ]]; then
+            echo "Downloading from android-14.0.0_r33"
+            curl -LO https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-14.0.0_r33/${{ inputs.clang_version }}.tar.gz
+          else
+            echo "Downloading from android16-qpr2-release"
+            curl -LO https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android16-qpr2-release/${{ inputs.clang_version }}.tar.gz
+          fi
+          tar -xf "${{ inputs.clang_version }}.tar.gz" -C ${{ inputs.clang_version }}
+
+      - name: Compile Kernel
+        env:
+          KSU_TYPE: ${{ inputs.ksu_type }}
+          KSU_CMD: ${{ inputs.ksu_custom_cmd }}
+          ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+          DEFCONFIG: ${{ inputs.defconfig_name }}
+          PATCH_URL: ${{ inputs.susfs_patch_url }}
+          HOOK_URL: ${{ inputs.susfs_hook_script_url }}
+        run: |
+          CLANG_ROOT="${GITHUB_WORKSPACE}/toolchains/${{ inputs.clang_version }}/bin"
+          export PATH="${CLANG_ROOT}:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export CC="${CLANG_ROOT}/clang"
+          export CXX="${CLANG_ROOT}/clang++"
+          export HOSTCC="${CLANG_ROOT}/clang"
+          export HOSTCXX="${CLANG_ROOT}/clang++"
+          export LD="${CLANG_ROOT}/ld.lld"
+          export AR="${CLANG_ROOT}/llvm-ar"
+          export NM="${CLANG_ROOT}/llvm-nm"
+          export OBJCOPY="${CLANG_ROOT}/llvm-objcopy"
+          export OBJDUMP="${CLANG_ROOT}/llvm-objdump"
+          export STRIP="${CLANG_ROOT}/llvm-strip"
+          export CROSS_COMPILE=aarch64-linux-gnu-
+
+          cd kernel
+          DEFCONFIG_FILE="arch/arm64/configs/${DEFCONFIG}"
+          if [ ! -f "$DEFCONFIG_FILE" ]; then
+            echo "::error::Defconfig not found: $DEFCONFIG_FILE"
+            exit 1
+          fi
+
+          # ---------- KernelSU setup ----------
+          case "$KSU_TYPE" in
+            "KernelSU-by-xx")
+              curl -fLSs "https://raw.githubusercontent.com/AstroByteX-Code/KernelSU/refs/heads/Sky/kernel/setup.sh" | bash -s Sky
+              ;;
+            "ReSukiSU")
+              curl -fLSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash -s main
+              ;;
+            "Custom")
+              echo "Running custom KSU command: $KSU_CMD"
+              bash -c "$KSU_CMD"
+              ;;
+          esac
+          touch ./.scmversion
+
+          # ---------- SUSFS (optional) ----------
+          if [[ "$ENABLE_SUSFS" == "true" ]]; then
+            [ -z "$PATCH_URL" ] && PATCH_URL="https://raw.githubusercontent.com/JackA1ltman/NonGKI_Kernel_Build_2nd/refs/heads/mainline/Patches/Patch/susfs_patch_to_4.14.patch"
+            [ -z "$HOOK_URL" ]  && HOOK_URL="https://raw.githubusercontent.com/JackA1ltman/NonGKI_Kernel_Build_2nd/refs/heads/mainline/Patches/susfs_inline_hook_patches.sh"
+
+            curl -fLo susfs.patch "$PATCH_URL"
+            curl -fLo inline.sh "$HOOK_URL"
+
+            # Fail early (before touching the tree) if the patch doesn't apply cleanly
+            patch -p1 --dry-run < susfs.patch
+            patch -p1 < susfs.patch
+            bash inline.sh
+          fi
+
+          # ---------- Defconfig ----------
+          if [[ "$KSU_TYPE" != "None" ]]; then
+            echo "CONFIG_KSU=y" >> "$DEFCONFIG_FILE"
+            if [[ "$ENABLE_SUSFS" == "true" ]]; then
+              echo "CONFIG_KSU_SUSFS=y" >> "$DEFCONFIG_FILE"
+            else
+              # KSU Kconfig has 'default y' for SUSFS, so it must be disabled explicitly
+              echo "# CONFIG_KSU_SUSFS is not set" >> "$DEFCONFIG_FILE"
+            fi
+          fi
+
+          make O=out "$DEFCONFIG"
+
+          if [[ "$KSU_TYPE" == "KernelSU-by-xx" ]]; then
+            echo "CONFIG_KSU_TAMPER_SYSCALL_TABLE=y" >> out/.config
+          fi
+
+          echo "---- KSU related config ----"
+          grep -E "CONFIG_KSU" out/.config || true
+
+          if [[ "$ENABLE_SUSFS" != "true" ]] && grep -q "^CONFIG_KSU_SUSFS=y" out/.config; then
+            echo "::error::SUSFS is still enabled in .config although enable_susfs=false"
+            exit 1
+          fi
+
+          make -j$(nproc) O=out
+
+      - name: Make AnyKernel3
+        env:
+          KSU_TYPE: ${{ inputs.ksu_type }}
+          ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+          DEVICE: ${{ inputs.device_codename }}
+        run: |
+          if [[ "$ENABLE_SUSFS" == "true" ]]; then SUS_TAG="susfs"; else SUS_TAG="nosusfs"; fi
+          ZIP_NAME="${DEVICE}_${KSU_TYPE}_${SUS_TAG}_$(date -u +"%Y%m%d_%H%M")"
+          echo "REL_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          BOOT_DIR="kernel/out/arch/arm64/boot"
+          git clone -b RMX2020 https://github.com/szyryjn/AnyKernel3
+
+          # Priority logic for Kernel Image
+          if [ -f $BOOT_DIR/Image.gz-dtb ]; then
+              echo "Found Image.gz-dtb, using it."
+              cp $BOOT_DIR/Image.gz-dtb AnyKernel3/Image.gz-dtb
+          elif [ -f $BOOT_DIR/Image.gz ]; then
+              echo "Image.gz-dtb not found, using Image.gz."
+              cp $BOOT_DIR/Image.gz AnyKernel3/Image.gz
+          fi
+
+          # Optional DTBO handling
+          if [ -f $BOOT_DIR/dtbo.img ]; then
+              echo "dtbo.img found, adding to AnyKernel."
+              cp $BOOT_DIR/dtbo.img AnyKernel3/dtbo.img
+          fi
+
+          cd AnyKernel3
+          if [[ "$KSU_TYPE" != "None" ]]; then
+            sed -i "s|ksu_supported=false|ksu_supported=true|" anykernel.sh
+          fi
+          zip -r9 ../"${ZIP_NAME}.zip" * -x .git
+
+      - name: Create GitHub Release
+        run: |
+          cd ${GITHUB_WORKSPACE}
+          ZIP_FILE=$(ls *.zip)
+          BOOT_DIR="kernel/out/arch/arm64/boot"
+          EXTRA_FILES=""
+          for img in Image Image.gz Image.gz-dtb; do
+            if [ -f "${BOOT_DIR}/${img}" ]; then
+              cp "${BOOT_DIR}/${img}" "${GITHUB_WORKSPACE}/${img}"
+              EXTRA_FILES="${EXTRA_FILES} ${img}"
+            fi
+          done
+          gh release create "$REL_NAME" --title "$REL_NAME" --notes "" "${ZIP_FILE}" ${EXTRA_FILES}
